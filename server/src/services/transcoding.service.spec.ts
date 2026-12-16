@@ -5,6 +5,7 @@ import {
   HLS_CLEANUP_INTERVAL_MS,
   HLS_INACTIVITY_TIMEOUT_MS,
   HLS_LEASE_DURATION_MS,
+  HLS_SEGMENT_POLL_INTERVAL_MS,
 } from 'src/constants.js';
 import { TranscodingService } from 'src/services/transcoding.service.js';
 import { VIDEO_STREAM_SESSION_PK_CONSTRAINT } from 'src/utils/database.js';
@@ -30,6 +31,8 @@ describe(TranscodingService.name, () => {
       completeSegment(i);
     }
   };
+
+  const segmentResults = () => mocks.websocket.serverSend.mock.calls.filter(([event]) => event === 'HlsSegmentResult');
 
   beforeEach(() => {
     ({ sut, mocks } = newTestService(TranscodingService));
@@ -318,6 +321,92 @@ describe(TranscodingService.name, () => {
         'HlsSegmentResult',
         expect.objectContaining({ segmentIndex: 0 }),
       );
+    });
+  });
+
+  describe('segment polling', () => {
+    let proc: ReturnType<typeof mockSpawn>;
+    let readySegments: Set<number>;
+
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      proc = mockSpawn(0, '', '');
+      vi.mocked(proc.on).mockReturnValue(proc);
+      mocks.process.spawn.mockReturnValue(proc);
+      readySegments = new Set();
+      mocks.storage.checkFileExists.mockImplementation((path) =>
+        Promise.resolve(readySegments.has(Number(/seg_(\d+)\.m4s$/.exec(path)?.[1]))),
+      );
+
+      await sut.onSessionRequest({ sessionId, assetId, ownerId });
+      await sut.onSegmentRequest({ sessionId, assetId, variantIndex: 0, segmentIndex: 0 });
+      mocks.websocket.serverSend.mockClear();
+    });
+
+    const exitCleanly = () => {
+      const onCalls = vi.mocked(proc.on).mock.calls as unknown as [string, (code: number) => void][];
+      onCalls.find(([event]) => event === 'exit')?.[1](0);
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('reports segments found by polling when the watcher never fires', async () => {
+      readySegments = new Set([0, 1]);
+
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS);
+
+      expect(mocks.storage.checkFileExists).toHaveBeenCalledWith(
+        '/data/encoded-video/user-1/se/ss/session-1/0/seg_0.m4s',
+      );
+      expect(segmentResults()).toEqual([
+        ['HlsSegmentResult', { sessionId, variantIndex: 0, segmentIndex: 0 }],
+        ['HlsSegmentResult', { sessionId, variantIndex: 0, segmentIndex: 1 }],
+      ]);
+    });
+
+    it('reports a segment once when both polling and the watcher see it', async () => {
+      readySegments = new Set([0]);
+
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS);
+      completeSegment(0);
+
+      expect(segmentResults()).toEqual([['HlsSegmentResult', { sessionId, variantIndex: 0, segmentIndex: 0 }]]);
+    });
+
+    it('reports the last segment when ffmpeg exits before the next poll', async () => {
+      readySegments = new Set([0]);
+
+      exitCleanly();
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS * 2);
+
+      expect(segmentResults()).toEqual([['HlsSegmentResult', { sessionId, variantIndex: 0, segmentIndex: 0 }]]);
+    });
+
+    it('reports the last segment when ffmpeg exits while a poll is still running', async () => {
+      const { promise: runningCheck, resolve: finishRunningCheck } = Promise.withResolvers<boolean>();
+      mocks.storage.checkFileExists.mockReturnValueOnce(runningCheck);
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS);
+
+      readySegments = new Set([0]);
+      exitCleanly();
+      finishRunningCheck(false);
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS * 2);
+
+      expect(segmentResults()).toEqual([['HlsSegmentResult', { sessionId, variantIndex: 0, segmentIndex: 0 }]]);
+    });
+
+    it('stops polling once ffmpeg exits', async () => {
+      exitCleanly();
+      await vi.advanceTimersByTimeAsync(0);
+      mocks.storage.checkFileExists.mockClear();
+      readySegments = new Set([0]);
+
+      await vi.advanceTimersByTimeAsync(HLS_SEGMENT_POLL_INTERVAL_MS * 2);
+
+      expect(mocks.storage.checkFileExists).not.toHaveBeenCalled();
+      expect(segmentResults()).toEqual([]);
     });
   });
 

@@ -10,6 +10,7 @@ import {
   HLS_LEASE_DURATION_MS,
   HLS_SEGMENT_DURATION,
   HLS_SEGMENT_FILENAME_REGEX,
+  HLS_SEGMENT_POLL_INTERVAL_MS,
   HLS_VARIANTS,
 } from 'src/constants.js';
 import { StorageCore } from 'src/cores/storage.core.js';
@@ -282,30 +283,37 @@ export class TranscodingService extends BaseService {
     // observable — the only signal we need to tell the API worker the
     // segment is ready to serve.
     const watcher = this.storageRepository.watchDir(variantDir, (eventType, filename) => {
-      if (eventType !== 'rename' || !filename || session.process !== process) {
+      if (eventType !== 'rename' || !filename) {
         return;
       }
       const match = HLS_SEGMENT_FILENAME_REGEX.exec(filename);
       if (!match) {
         return;
       }
-      const segmentIndex = Number.parseInt(match[1]);
-      const expected = session.lastCompletedSegment === null ? session.startSegment : session.lastCompletedSegment + 1;
-      // Ignore stale events from old process after seek
-      if (expected === null || segmentIndex !== expected) {
-        return;
-      }
-      session.lastCompletedSegment = segmentIndex;
-      this.websocketRepository.serverSend('HlsSegmentResult', {
-        sessionId: session.id,
-        variantIndex,
-        segmentIndex,
-      });
-      this.applyBackpressure(session);
+      this.onSegmentReady(session, process, variantIndex, Number.parseInt(match[1]));
     });
     watcher.on('error', (error) => {
       this.logger.error(`watcher error for ${variantDir}: ${error}`);
     });
+
+    let pendingPoll: Promise<void> | undefined;
+    const pollSegments = () => {
+      pendingPoll ??= this.findReadySegments(session, process, variantIndex, variantDir).finally(() => {
+        pendingPoll = undefined;
+      });
+      return pendingPoll;
+    };
+    const pollRemainingSegments = async () => {
+      await pendingPoll;
+      await pollSegments();
+    };
+    const pollInterval = setInterval(() => {
+      if (session.process === process) {
+        void pollSegments();
+      } else {
+        clearInterval(pollInterval);
+      }
+    }, HLS_SEGMENT_POLL_INTERVAL_MS);
 
     process.stderr!.on('data', (chunk: Buffer) => {
       if (session.process !== process) {
@@ -316,17 +324,19 @@ export class TranscodingService extends BaseService {
 
     process.on('exit', (code) => {
       watcher.close();
+      clearInterval(pollInterval);
       if (session.process !== process || session.variantIndex !== variantIndex) {
         return;
       }
-      session.paused = false;
-      session.process = null;
-      session.lastCompletedSegment = null;
 
       if (!code) {
+        void pollRemainingSegments()
+          .catch((error) => this.logger.error(`Failed to check final segments for session ${session.id}: ${error}`))
+          .finally(() => this.clearTranscode(session, process));
         return;
       }
 
+      this.clearTranscode(session, process);
       this.logger.error(
         `FFmpeg exited with code ${code} for variant ${variantIndex} asset ${session.assetId}\n${stderr}`,
       );
@@ -334,6 +344,45 @@ export class TranscodingService extends BaseService {
         this.logger.error(`Failed to end session ${session.id} after ffmpeg exit: ${error}`),
       );
     });
+  }
+
+  private clearTranscode(session: Session, process: ChildProcess) {
+    if (session.process !== process) {
+      return;
+    }
+    session.paused = false;
+    session.process = null;
+    session.lastCompletedSegment = null;
+  }
+
+  private async findReadySegments(session: Session, process: ChildProcess, variantIndex: number, variantDir: string) {
+    let segmentIndex = this.getNextSegment(session);
+    while (
+      segmentIndex !== null &&
+      session.process === process &&
+      (await this.storageRepository.checkFileExists(join(variantDir, `seg_${segmentIndex}.m4s`)))
+    ) {
+      this.onSegmentReady(session, process, variantIndex, segmentIndex);
+      segmentIndex = this.getNextSegment(session);
+    }
+  }
+
+  private getNextSegment(session: Session) {
+    return session.lastCompletedSegment === null ? session.startSegment : session.lastCompletedSegment + 1;
+  }
+
+  private onSegmentReady(session: Session, process: ChildProcess, variantIndex: number, segmentIndex: number) {
+    // Ignore stale events from old process after seek
+    if (session.process !== process || segmentIndex !== this.getNextSegment(session)) {
+      return;
+    }
+    session.lastCompletedSegment = segmentIndex;
+    this.websocketRepository.serverSend('HlsSegmentResult', {
+      sessionId: session.id,
+      variantIndex,
+      segmentIndex,
+    });
+    this.applyBackpressure(session);
   }
 
   private stopTranscode(session: Session) {
